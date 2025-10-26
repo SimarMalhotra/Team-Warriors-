@@ -1,0 +1,709 @@
+// App.js
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  SafeAreaView,
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  FlatList,
+  ScrollView,
+  ActivityIndicator,
+  StyleSheet,
+  KeyboardAvoidingView,
+  Platform,
+} from 'react-native';
+import { initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  signInAnonymously,
+  signInWithCustomToken,
+  onAuthStateChanged,
+} from 'firebase/auth';
+import {
+  getFirestore,
+  doc,
+  setDoc,
+  collection,
+  query,
+  onSnapshot,
+  addDoc,
+  Timestamp,
+  setLogLevel
+} from 'firebase/firestore';
+
+/*
+  NOTE:
+  - This file is a cleaned and RN-compatible version of your original App.js.
+  - It avoids web-only style props (like gap) and fixes some small issues.
+  - Replace placeholders (__firebase_config, __initial_auth_token, __app_id, API_KEY) at runtime as needed.
+*/
+
+// ---------------- Utility ----------------
+const getTodayKey = (date = new Date()) => date.toISOString().split('T')[0];
+
+const calculateStreak = (habits, dailyLogs) => {
+  if (!habits || habits.length === 0) return { current: 0, longest: 0 };
+
+  const dateKeys = Object.keys(dailyLogs || {}).sort((a, b) => new Date(b) - new Date(a));
+  const isDayComplete = (log) => {
+    if (!log || !log.completedHabits) return false;
+    const completedCount = Object.keys(log.completedHabits || {}).length;
+    return completedCount >= habits.length;
+  };
+
+  // Longest streak calculation by scanning chronological days
+  let longest = 0;
+  let temp = 0;
+  for (let i = 0; i < dateKeys.length; i++) {
+    const key = dateKeys[i];
+    if (isDayComplete(dailyLogs[key])) {
+      temp += 1;
+    } else {
+      longest = Math.max(longest, temp);
+      temp = 0;
+    }
+
+    // break streak if gap between consecutive keys is more than 1 day
+    if (i < dateKeys.length - 1) {
+      const currentDate = new Date(key);
+      const nextDate = new Date(dateKeys[i + 1]);
+      const diff = (currentDate - nextDate) / (1000 * 60 * 60 * 24);
+      if (diff > 1) {
+        longest = Math.max(longest, temp);
+        temp = 0;
+      }
+    }
+  }
+  longest = Math.max(longest, temp);
+
+  // Current streak: count back from today
+  let current = 0;
+  const today = new Date();
+  for (let i = 0; ; i++) {
+    const d = new Date(today);
+    d.setDate(d.getDate() - i);
+    const key = getTodayKey(d);
+    const log = dailyLogs[key];
+    if (isDayComplete(log)) current += 1;
+    else break;
+  }
+
+  return { current, longest };
+};
+
+// ---------------- Gemini Helpers (fetchWithRetry + simplified API calls) ----------------
+const API_KEY = ""; // fill in at runtime if you want Gemini features
+const API_URL = API_KEY
+  ? `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${API_KEY}`
+  : null;
+
+const fetchWithRetry = async (url, options, retries = 0) => {
+  const maxRetries = 3;
+  try {
+    const resp = await fetch(url, options);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return await resp.json();
+  } catch (err) {
+    if (retries < maxRetries) {
+      const delay = Math.pow(2, retries) * 1000 + Math.random() * 1000;
+      await new Promise(res => setTimeout(res, delay));
+      return fetchWithRetry(url, options, retries + 1);
+    }
+    throw err;
+  }
+};
+
+const getStressAnalysis = async (stressorText) => {
+  if (!API_URL) return "AI service not configured.";
+  const systemPrompt = "You are MindTrack's Stress Analyst AI. Provide a 1-sentence empathetic summary followed by 2-3 bulleted coping tips. Don't use markdown headers.";
+  const payload = {
+    contents: [{ parts: [{ text: `Analyze: "${stressorText}"` }] }],
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+  };
+  try {
+    const response = await fetchWithRetry(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const candidate = response.candidates?.[0];
+    const text = candidate?.content?.parts?.[0]?.text || "No analysis available.";
+    return text;
+  } catch (err) {
+    return "AI analysis failed.";
+  }
+};
+
+const getAgenticInsights = async (logs, habits) => {
+  if (!API_URL) return { error: "AI not configured." };
+  const last7 = Object.entries(logs || {})
+    .sort(([a], [b]) => new Date(b) - new Date(a))
+    .slice(0, 7)
+    .map(([date, data]) => ({ date, ...data }));
+  const habitNames = (habits || []).map(h => h.name).join(', ');
+  const systemPrompt = "You are the MindTrack Predictive Agent. Output only JSON with moodTrendSummary, riskAlert, proactiveSuggestion.";
+  const userQuery = `Analyze last 7 days: ${JSON.stringify(last7)}. Habits: ${habitNames}`;
+  const responseSchema = {
+    type: "OBJECT",
+    properties: {
+      moodTrendSummary: { type: "STRING" },
+      riskAlert: { type: "STRING" },
+      proactiveSuggestion: { type: "STRING" },
+    },
+    propertyOrdering: ["moodTrendSummary", "riskAlert", "proactiveSuggestion"]
+  };
+
+  const payload = {
+    contents: [{ parts: [{ text: userQuery }] }],
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    generationConfig: { responseMimeType: "application/json", responseSchema }
+  };
+
+  try {
+    const response = await fetchWithRetry(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const text = response.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (text) {
+      try {
+        return JSON.parse(text);
+      } catch (e) {
+        return { error: "AI returned unparsable JSON." };
+      }
+    }
+    return { error: "No AI response content." };
+  } catch (err) {
+    return { error: "Agentic analysis failed." };
+  }
+};
+
+// ---------------- UI Components (RN) ----------------
+const SmallButton = ({ title, onPress, disabled }) => (
+  <TouchableOpacity onPress={onPress} disabled={disabled} style={[styles.button, disabled && styles.buttonDisabled]}>
+    <Text style={styles.buttonText}>{title}</Text>
+  </TouchableOpacity>
+);
+
+const HabitItem = ({ habit, completed, toggle }) => (
+  <TouchableOpacity onPress={() => toggle(habit.id)} style={[styles.habitRow, completed ? styles.habitComplete : styles.habitPending]}>
+    <View style={{ flex: 1 }}>
+      <Text style={[styles.habitTitle, completed && styles.habitTitleComplete]}>{habit.name}</Text>
+      <Text style={styles.habitSubtitle}>{habit.goal || 'Daily check-in'}</Text>
+    </View>
+    <Text style={{ fontSize: 20 }}>{completed ? '✅' : '⬜'}</Text>
+  </TouchableOpacity>
+);
+
+// ---------------- Main App ----------------
+export default function App() {
+  const [db, setDb] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+
+  const [habits, setHabits] = useState([]);
+  const [dailyLogs, setDailyLogs] = useState({});
+  const [activeTab, setActiveTab] = useState('dashboard');
+  const [darkMode, setDarkMode] = useState(true);
+
+  const todayKey = useMemo(() => getTodayKey(), []);
+  const todayLog = useMemo(() => dailyLogs[todayKey] || {
+    completedHabits: {},
+    mood: 'Neutral',
+    height: null,
+    weight: null,
+    stressors: '',
+    mentalGoal: '',
+    waterIntake: '',
+    workout: ''
+  }, [dailyLogs, todayKey]);
+
+  // Firebase init & auth
+  useEffect(() => {
+    let firebaseConfig = {};
+    try {
+      firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+    } catch (e) {
+      console.warn('No firebase config provided.');
+    }
+
+    if (!firebaseConfig || Object.keys(firebaseConfig).length === 0) {
+      console.warn('Firebase is not configured; persistence disabled.');
+      setIsAuthReady(true);
+      return;
+    }
+
+    try {
+      setLogLevel('debug');
+    } catch (e) {
+      // In case setLogLevel is not available in the installed SDK, ignore.
+    }
+
+    const app = initializeApp(firebaseConfig);
+    const firestore = getFirestore(app);
+    const auth = getAuth(app);
+    setDb(firestore);
+
+    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (user) setUserId(user.uid);
+      else {
+        if (initialAuthToken) {
+          signInWithCustomToken(auth, initialAuthToken)
+            .then(uc => setUserId(uc.user.uid))
+            .catch(() => {
+              signInAnonymously(auth).then(uc => setUserId(uc.user.uid));
+            });
+        } else {
+          signInAnonymously(auth).then(uc => setUserId(uc.user.uid));
+        }
+      }
+      setIsAuthReady(true);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // Firestore listeners
+  useEffect(() => {
+    if (!db || !userId || !isAuthReady) return;
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'mindtrack-default-app';
+    const habitsPath = `/artifacts/${appId}/users/${userId}/mindtrack_habits`;
+    const logsPath = `/artifacts/${appId}/users/${userId}/mindtrack_logs`;
+
+    const qHabits = query(collection(db, habitsPath));
+    const unsubHabits = onSnapshot(qHabits, (snap) => {
+      const out = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => (a.createdAt?.seconds || 0) - (b.createdAt?.seconds || 0));
+      setHabits(out);
+    }, (err) => console.warn('habits listener', err));
+
+    const qLogs = query(collection(db, logsPath));
+    const unsubLogs = onSnapshot(qLogs, (snap) => {
+      const acc = {};
+      snap.docs.forEach(d => { acc[d.id] = d.data(); });
+      setDailyLogs(acc);
+    }, (err) => console.warn('logs listener', err));
+
+    return () => {
+      unsubHabits && unsubHabits();
+      unsubLogs && unsubLogs();
+    };
+  }, [db, userId, isAuthReady]);
+
+  // Firestore actions
+  const addHabit = async (habitData) => {
+    if (!db || !userId) return;
+    try {
+      const appId = typeof __app_id !== 'undefined' ? __app_id : 'mindtrack-default-app';
+      const habitsPath = `/artifacts/${appId}/users/${userId}/mindtrack_habits`;
+      await addDoc(collection(db, habitsPath), habitData);
+    } catch (err) {
+      console.warn('addHabit', err);
+    }
+  };
+
+  const updateDailyLog = useCallback(async (logData) => {
+    if (!db || !userId) return;
+    try {
+      const appId = typeof __app_id !== 'undefined' ? __app_id : 'mindtrack-default-app';
+      const logsPath = `/artifacts/${appId}/users/${userId}/mindtrack_logs`;
+      const docRef = doc(db, logsPath, todayKey);
+      await setDoc(docRef, { ...logData, lastUpdated: Timestamp.now() }, { merge: true });
+    } catch (err) {
+      console.warn('updateDailyLog', err);
+    }
+  }, [db, userId, todayKey]);
+
+  const handleHabitToggle = useCallback((habitId) => {
+    const isCompleted = todayLog.completedHabits?.[habitId] === true;
+    const newCompleted = { ...(todayLog.completedHabits || {}) };
+    if (isCompleted) delete newCompleted[habitId];
+    else newCompleted[habitId] = true;
+    updateDailyLog({ completedHabits: newCompleted });
+  }, [todayLog, updateDailyLog]);
+
+  const handleMoodChange = useCallback((m) => updateDailyLog({ mood: m }), [updateDailyLog]);
+
+  // Small local UI state for adding habits & stress analysis
+  const [newHabitName, setNewHabitName] = useState('');
+  const [newHabitGoal, setNewHabitGoal] = useState('');
+  const [stressInput, setStressInput] = useState('');
+  const [stressAnalysis, setStressAnalysis] = useState('');
+  const [stressLoading, setStressLoading] = useState(false);
+  const [agentic, setAgentic] = useState(null);
+  const [agenticLoading, setAgenticLoading] = useState(false);
+
+  // Run agentic analysis when dailyLogs / habits change
+  useEffect(() => {
+    const run = async () => {
+      if ((habits?.length || 0) === 0 || Object.keys(dailyLogs || {}).length < 2) {
+        setAgentic({
+          moodTrendSummary: "Log at least two days and one habit to enable predictive analysis.",
+          riskAlert: "Agent is waiting for sufficient historical data.",
+          proactiveSuggestion: "Please log your mood and habits daily!"
+        });
+        return;
+      }
+      setAgenticLoading(true);
+      const r = await getAgenticInsights(dailyLogs, habits);
+      setAgentic(r);
+      setAgenticLoading(false);
+    };
+    run();
+  }, [dailyLogs, habits]);
+
+  const onAddHabit = async () => {
+    if (!newHabitName.trim()) return;
+    await addHabit({
+      name: newHabitName.trim(),
+      goal: newHabitGoal.trim() || 'Daily Check-in',
+      createdAt: Timestamp.now(),
+      userId,
+    });
+    setNewHabitName('');
+    setNewHabitGoal('');
+  };
+
+  const analyzeStress = async () => {
+    if (!stressInput.trim()) {
+      setStressAnalysis("Please enter stressors first.");
+      return;
+    }
+    setStressLoading(true);
+    const r = await getStressAnalysis(stressInput);
+    setStressAnalysis(r);
+    setStressLoading(false);
+    updateDailyLog({ stressors: stressInput });
+  };
+
+  // Derived streaks
+  const { current: currentStreak, longest: longestStreak } = useMemo(() => calculateStreak(habits, dailyLogs), [habits, dailyLogs]);
+
+  // Simple navigation render
+  const renderDashboard = () => (
+    <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
+      <View style={styles.panel}>
+        <Text style={styles.panelTitle}>MindTrack Predictive Agent</Text>
+        {agenticLoading ? <ActivityIndicator /> : agentic?.error ? (
+          <Text style={styles.errorText}>{agentic.error}</Text>
+        ) : (
+          <View>
+            <Text style={styles.smallLabel}>Mood Trend</Text>
+            <Text style={styles.panelText}>{agentic?.moodTrendSummary}</Text>
+            <Text style={styles.smallLabel}>Risk Alert</Text>
+            <Text style={styles.panelText}>{agentic?.riskAlert}</Text>
+            <Text style={styles.smallLabel}>Suggestion</Text>
+            <Text style={styles.panelText}>{agentic?.proactiveSuggestion}</Text>
+            <SmallButton title="Re-Analyze Now" onPress={() => {
+              setAgenticLoading(true);
+              getAgenticInsights(dailyLogs, habits).then(r => { setAgentic(r); setAgenticLoading(false); });
+            }} />
+          </View>
+        )}
+      </View>
+
+      <View style={styles.panel}>
+        <Text style={styles.panelTitle}>How are you feeling today?</Text>
+        <View style={styles.row}>
+          {['Neutral', 'Calm', 'Motivated', 'Stressed'].map((m, idx) => (
+            <TouchableOpacity
+              key={m}
+              onPress={() => handleMoodChange(m)}
+              style={[styles.moodBtn, todayLog.mood === m && styles.moodActive, idx < 3 && { marginRight: 8 }]}
+            >
+              <Text style={styles.moodText}>{m}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      </View>
+
+      <View style={styles.panel}>
+        <Text style={styles.panelTitle}>Daily Streak Score</Text>
+        <View style={styles.rowSpace}>
+          <View style={{ alignItems: 'center' }}>
+            <Text style={styles.bigNumber}>{currentStreak}</Text>
+            <Text style={styles.smallLabel}>Current Streak</Text>
+          </View>
+          <View style={{ alignItems: 'center' }}>
+            <Text style={styles.bigNumber}>{longestStreak}</Text>
+            <Text style={styles.smallLabel}>Longest</Text>
+          </View>
+        </View>
+        <View style={styles.streakNote}>
+          {Object.keys(todayLog.completedHabits || {}).length === habits.length && habits.length > 0 ? (
+            <Text style={{ color: '#6EE7B7' }}>🔥 Day Complete! Keep the momentum going.</Text>
+          ) : habits.length === 0 ? (
+            <Text style={{ color: '#FBBF24' }}>Define habits to start tracking your streak!</Text>
+          ) : (
+            <Text style={{ color: '#F87171' }}>⏳ Check off {habits.length - Object.keys(todayLog.completedHabits || {}).length} habits to keep the streak alive!</Text>
+          )}
+        </View>
+      </View>
+
+      <View style={styles.panel}>
+        <Text style={styles.panelTitle}>Daily Check-In ({todayKey})</Text>
+        {habits.length === 0 ? (
+          <Text style={{ color: '#CBD5E1', marginVertical: 8 }}>No habits defined yet. Add one below.</Text>
+        ) : (
+          <FlatList
+            data={habits}
+            keyExtractor={(i) => i.id}
+            renderItem={({ item }) => (
+              <HabitItem
+                habit={item}
+                completed={!!todayLog.completedHabits?.[item.id]}
+                toggle={handleHabitToggle}
+              />
+            )}
+            scrollEnabled={false}
+          />
+        )}
+        <View style={{ marginTop: 12 }}>
+          <TextInput placeholder="Habit name" placeholderTextColor="#9CA3AF" value={newHabitName} onChangeText={setNewHabitName} style={styles.input} />
+          <TextInput placeholder="Goal (optional)" placeholderTextColor="#9CA3AF" value={newHabitGoal} onChangeText={setNewHabitGoal} style={styles.input} />
+          <SmallButton title="Add Habit" onPress={onAddHabit} />
+        </View>
+      </View>
+    </ScrollView>
+  );
+
+  const renderBody = () => (
+    <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
+      <View style={styles.panel}>
+        <Text style={styles.panelTitle}>BMI Calculator</Text>
+        <BMICalc dailyLog={todayLog} updateDailyLog={updateDailyLog} />
+      </View>
+    </ScrollView>
+  );
+
+  const renderMind = () => (
+    <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
+      <View style={styles.panel}>
+        <Text style={styles.panelTitle}>Daily Stressors</Text>
+        <TextInput
+          placeholder="Briefly log stressors..."
+          placeholderTextColor="#9CA3AF"
+          multiline
+          value={stressInput}
+          onChangeText={setStressInput}
+          style={[styles.input, { height: 90, textAlignVertical: 'top' }]}
+        />
+        <SmallButton title={stressLoading ? 'Analyzing...' : 'Analyze Stressors'} onPress={analyzeStress} disabled={stressLoading} />
+        {stressAnalysis ? <Text style={styles.analysisBox}>{stressAnalysis}</Text> : null}
+      </View>
+
+      <View style={styles.panel}>
+        <Text style={styles.panelTitle}>Mental Health Goal</Text>
+        <TextInput placeholder="e.g., 5 minutes breathing" placeholderTextColor="#9CA3AF" value={todayLog.mentalGoal || ''} onChangeText={(v) => updateDailyLog({ mentalGoal: v })} style={styles.input} />
+      </View>
+
+      <View style={styles.panel}>
+        <Text style={styles.panelTitle}>Workout</Text>
+        <TextInput placeholder="Today's workout" placeholderTextColor="#9CA3AF" value={todayLog.workout || ''} onChangeText={(v) => updateDailyLog({ workout: v })} style={styles.input} />
+      </View>
+    </ScrollView>
+  );
+
+  const renderChat = () => (
+    <View style={[styles.panel, { flex: 1 }]}>
+      <Text style={styles.panelTitle}>Zen Buddy</Text>
+      <Text style={{ color: '#9CA3AF', marginBottom: 8 }}>A simple local chat UI — AI requires API_KEY to function.</Text>
+      <ZenBuddyChat />
+    </View>
+  );
+
+  if (!isAuthReady) {
+    return (
+      <SafeAreaView style={styles.centerScreen}>
+        <ActivityIndicator size="large" />
+        <Text style={{ marginTop: 12 }}>Connecting to MindTrack...</Text>
+      </SafeAreaView>
+    );
+  }
+
+  return (
+    <SafeAreaView style={[styles.container, darkMode ? styles.darkBg : styles.lightBg]}>
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <View style={styles.header}>
+          <View>
+            <Text style={styles.appTitle}>🌙 MindTrack</Text>
+            <Text style={styles.appSubtitle}>Personal path to consistency</Text>
+          </View>
+          <TouchableOpacity onPress={() => setDarkMode(!darkMode)} style={styles.iconBtn}>
+            <Text style={{ fontSize: 18 }}>{darkMode ? '☀️' : '🌙'}</Text>
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.tabBar}>
+          <TouchableOpacity onPress={() => setActiveTab('dashboard')} style={[styles.tab, activeTab === 'dashboard' && styles.tabActive]}><Text style={styles.tabText}>Dashboard</Text></TouchableOpacity>
+          <TouchableOpacity onPress={() => setActiveTab('body')} style={[styles.tab, activeTab === 'body' && styles.tabActive]}><Text style={styles.tabText}>Body</Text></TouchableOpacity>
+          <TouchableOpacity onPress={() => setActiveTab('mind')} style={[styles.tab, activeTab === 'mind' && styles.tabActive]}><Text style={styles.tabText}>Mind</Text></TouchableOpacity>
+          <TouchableOpacity onPress={() => setActiveTab('chat')} style={[styles.tab, activeTab === 'chat' && styles.tabActive]}><Text style={styles.tabText}>Zen Buddy</Text></TouchableOpacity>
+        </View>
+
+        <View style={{ flex: 1, padding: 12 }}>
+          {activeTab === 'dashboard' && renderDashboard()}
+          {activeTab === 'body' && renderBody()}
+          {activeTab === 'mind' && renderMind()}
+          {activeTab === 'chat' && renderChat()}
+        </View>
+
+        <View style={styles.footer}>
+          <Text style={styles.footerText}>User: {userId || 'local'} | App: {typeof __app_id !== 'undefined' ? __app_id : 'default'}</Text>
+        </View>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
+  );
+}
+
+// ---------------- Small subcomponents used above ----------------
+const BMICalc = ({ dailyLog, updateDailyLog }) => {
+  const [height, setHeight] = useState(dailyLog.height ? String(dailyLog.height) : '');
+  const [weight, setWeight] = useState(dailyLog.weight ? String(dailyLog.weight) : '');
+  const [category, setCategory] = useState(dailyLog.healthCategory || 'Adult - Normal');
+
+  useEffect(() => {
+    setHeight(dailyLog.height ? String(dailyLog.height) : '');
+    setWeight(dailyLog.weight ? String(dailyLog.weight) : '');
+    setCategory(dailyLog.healthCategory || 'Adult - Normal');
+  }, [dailyLog]);
+
+  const bmi = useMemo(() => {
+    const h = parseFloat(height) / 100;
+    const w = parseFloat(weight);
+    if (h > 0 && w > 0) return (w / (h * h)).toFixed(2);
+    return null;
+  }, [height, weight]);
+
+  const saveProfile = () => {
+    updateDailyLog({ height: height ? parseFloat(height) : null, weight: weight ? parseFloat(weight) : null, healthCategory: category });
+  };
+
+  let status = 'Enter data';
+  if (bmi) {
+    const b = parseFloat(bmi);
+    if (b < 18.5) status = 'Underweight';
+    else if (b < 25) status = 'Healthy Weight';
+    else if (b < 30) status = 'Overweight';
+    else status = 'Obese';
+  }
+
+  return (
+    <View>
+      <Text style={styles.smallLabel}>Health Category</Text>
+      <TextInput value={category} onChangeText={setCategory} onBlur={saveProfile} style={styles.input} />
+      <View style={{ flexDirection: 'row' }}>
+        <TextInput placeholder="Height cm" keyboardType="numeric" style={[styles.input, { flex: 1, marginRight: 8 }]} value={height} onChangeText={setHeight} onBlur={saveProfile} />
+        <TextInput placeholder="Weight kg" keyboardType="numeric" style={[styles.input, { flex: 1 }]} value={weight} onChangeText={setWeight} onBlur={saveProfile} />
+      </View>
+      <View style={{ marginTop: 12, backgroundColor: '#0F172A', padding: 12, borderRadius: 8 }}>
+        <Text style={{ color: '#93C5FD' }}>Your BMI Score</Text>
+        <Text style={{ fontSize: 36, color: '#fff' }}>{bmi || '--.--'}</Text>
+        <Text style={{ color: '#A3E635', fontWeight: '600' }}>{status}</Text>
+      </View>
+    </View>
+  );
+};
+
+const ZenBuddyChat = () => {
+  const systemPrompt = "You are a 'Zen Buddy'—friendly, warm, encouraging. Keep responses concise.";
+  const [history, setHistory] = useState([{ sender: 'bot', text: "Hello! I'm your Zen Buddy. Ask me anything ✨" }]);
+  const [input, setInput] = useState('');
+  const [sending, setSending] = useState(false);
+
+  const callGemini = async (queryText) => {
+    if (!API_URL) {
+      setHistory(h => [...h, { sender: 'bot', text: "AI not configured. Set API_KEY to enable the chat." }]);
+      setSending(false);
+      return;
+    }
+    const payload = { contents: [{ parts: [{ text: queryText }] }], systemInstruction: { parts: [{ text: systemPrompt }] } };
+    try {
+      const resp = await fetchWithRetry(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const txt = resp.candidates?.[0]?.content?.parts?.[0]?.text || "I couldn't generate a response right now.";
+      setHistory(h => [...h, { sender: 'bot', text: txt }]);
+    } catch (err) {
+      setHistory(h => [...h, { sender: 'bot', text: "Connection error. Try again later." }]);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const send = () => {
+    if (!input.trim() || sending) return;
+    const t = input.trim();
+    setHistory(h => [...h, { sender: 'user', text: t }]);
+    setInput('');
+    setSending(true);
+    callGemini(t);
+  };
+
+  return (
+    <View style={{ flex: 1 }}>
+      <ScrollView style={{ flex: 1, marginBottom: 8 }}>
+        {history.map((m, i) => (
+          <View key={i} style={[styles.chatBubble, m.sender === 'user' ? styles.chatUser : styles.chatBot]}>
+            <Text style={{ color: '#fff' }}>{m.text}</Text>
+          </View>
+        ))}
+      </ScrollView>
+      <View style={{ flexDirection: 'row' }}>
+        <TextInput placeholder="Ask your Zen Buddy..." placeholderTextColor="#9CA3AF" value={input} onChangeText={setInput} style={[styles.input, { flex: 1, marginRight: 8 }]} />
+        <TouchableOpacity onPress={send} style={[styles.button, sending && styles.buttonDisabled]}>
+          <Text style={styles.buttonText}>{sending ? '...' : 'Send'}</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+};
+
+// ---------------- Styles ----------------
+const styles = StyleSheet.create({
+  container: { flex: 1 },
+  darkBg: { backgroundColor: '#0F172A' },
+  lightBg: { backgroundColor: '#F8FAFC' },
+  header: { padding: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  appTitle: { fontSize: 28, color: '#7C3AED', fontWeight: '800' },
+  appSubtitle: { color: '#94A3B8' },
+  iconBtn: { padding: 8, borderRadius: 8, backgroundColor: '#0B1220' },
+  tabBar: { flexDirection: 'row', marginHorizontal: 12, borderRadius: 12, overflow: 'hidden', backgroundColor: '#041127' },
+  tab: { flex: 1, padding: 10, alignItems: 'center' },
+  tabActive: { backgroundColor: '#0B1220' },
+  tabText: { color: '#E6EEF8', fontWeight: '600' },
+  panel: { backgroundColor: '#071630', padding: 12, borderRadius: 12, marginBottom: 12 },
+  panelTitle: { color: '#C7D2FE', fontWeight: '700', fontSize: 16, marginBottom: 8 },
+  panelText: { color: '#E6EEF8', marginBottom: 6 },
+  smallLabel: { color: '#94A3B8', fontSize: 12, marginBottom: 4 },
+  row: { flexDirection: 'row', justifyContent: 'space-between' },
+  rowSpace: { flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center', marginTop: 8 },
+  moodBtn: { padding: 12, borderRadius: 8, backgroundColor: '#0B1220', flex: 1, alignItems: 'center' },
+  moodActive: { backgroundColor: '#1E293B' },
+  moodText: { color: '#E6EEF8' },
+  bigNumber: { fontSize: 32, fontWeight: '800', color: '#fff' },
+  streakNote: { marginTop: 10, padding: 8, borderRadius: 8, backgroundColor: '#07172A' },
+  habitRow: { flexDirection: 'row', alignItems: 'center', padding: 12, borderRadius: 10, marginVertical: 6 },
+  habitComplete: { backgroundColor: '#1E293B' },
+  habitPending: { backgroundColor: '#071227' },
+  habitTitle: { color: '#E6EEF8', fontWeight: '700' },
+  habitTitleComplete: { textDecorationLine: 'line-through', color: '#9FB7D8' },
+  habitSubtitle: { color: '#94A3B8', fontSize: 12 },
+  input: { backgroundColor: '#0B1220', color: '#E6EEF8', padding: 10, borderRadius: 8, marginTop: 8 },
+  button: { backgroundColor: '#4F46E5', padding: 12, borderRadius: 8, alignItems: 'center', marginTop: 8 },
+  buttonDisabled: { backgroundColor: '#334155' },
+  buttonText: { color: '#fff', fontWeight: '700' },
+  centerScreen: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#0F172A' },
+  footer: { padding: 8, alignItems: 'center' },
+  footerText: { color: '#64748B', fontSize: 12 },
+  analysisBox: { marginTop: 8, padding: 10, backgroundColor: '#081323', borderRadius: 8, color: '#CBD5E1' },
+  chatBubble: { padding: 10, borderRadius: 10, marginBottom: 8 },
+  chatUser: { backgroundColor: '#0B1220', alignSelf: 'flex-end' },
+  chatBot: { backgroundColor: '#07172A', alignSelf: 'flex-start' },
+  errorText: { color: '#F87171' }
+});
